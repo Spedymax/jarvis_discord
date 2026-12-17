@@ -71,3 +71,54 @@ def test_reason_helpers():
     assert _reason_is_load_failed("LOAD_FAILED")
     assert not _reason_is_load_failed("finished")
     assert _reason_is_replaced("replaced")
+
+
+async def test_youtube_fallback_retries_with_clean_artist_and_song(monkeypatch, fake_player):
+    gp = GuildPlayer(wl=fake_player)
+    failed = _t(
+        title="Morphine - Buena (Official Music Video)",
+        author="RHINO",
+        source="youtube",
+    )
+    replacement = _t(title="Buena", author="Morphine", identifier="sc1")
+    search = AsyncMock(side_effect=[[], [replacement]])
+    monkeypatch.setattr(fallback.wavelink.Playable, "search", search)
+
+    assert await fallback.try_fallback(gp, failed) is replacement
+    assert [c.args[0] for c in search.await_args_list] == [
+        "scsearch:RHINO - Morphine - Buena (Official Music Video)",
+        "scsearch:Morphine Buena",
+    ]
+    assert all(c.kwargs == {"source": None} for c in search.await_args_list)
+    fake_player.play.assert_awaited_once_with(replacement)
+
+
+async def test_youtube_fallback_does_not_retry_after_exact_hit(monkeypatch):
+    failed = _t(title="Artist - Song [Official Audio]", author="Uploader", source="youtube")
+    replacement = _t(identifier="sc1")
+    search = AsyncMock(return_value=[replacement])
+    monkeypatch.setattr(fallback.wavelink.Playable, "search", search)
+
+    assert await fallback.find_fallback(failed) is replacement
+    search.assert_awaited_once_with("scsearch:Uploader - Artist - Song [Official Audio]", source=None)
+
+
+async def test_title_only_cleanup_keeps_version_and_artist(monkeypatch):
+    failed = _t(title="Song (Live) [Official Video]", author="Artist", source="youtube")
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(fallback.wavelink.Playable, "search", search)
+
+    assert await fallback.find_fallback(failed) is None
+    assert [c.args[0] for c in search.await_args_list] == [
+        "scsearch:Artist - Song (Live) [Official Video]",
+        "scsearch:Artist Song (Live)",
+    ]
+
+
+async def test_soundcloud_fallback_keeps_single_youtube_query(monkeypatch):
+    failed = _t(title="Song (Official Audio)", source="soundcloud")
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(fallback.wavelink.Playable, "search", search)
+
+    assert await fallback.find_fallback(failed) is None
+    search.assert_awaited_once_with("ytsearch:Artist - Song (Official Audio)", source=None)

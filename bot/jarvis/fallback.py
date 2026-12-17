@@ -7,6 +7,7 @@ broken pair of sources can't ping-pong forever.
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 import wavelink
@@ -39,6 +40,36 @@ def fallback_query(track: Any) -> str | None:
     return f"ytsearch:{text}"
 
 
+_VIDEO_LABEL = r"(?:official (?:music |lyric )?video|official audio|music video|lyric video|lyrics?)"
+_VIDEO_SUFFIX = re.compile(
+    rf"\s*(?:\(\s*{_VIDEO_LABEL}\s*\)|\[\s*{_VIDEO_LABEL}\s*\])\s*$",
+    re.IGNORECASE,
+)
+_ARTIST_SEPARATOR = re.compile(r"\s+[-–—]\s+")
+
+
+def _clean_soundcloud_query(track: Any) -> str | None:
+    if "youtube" not in (getattr(track, "source", None) or "").lower():
+        return None
+    title = (getattr(track, "title", None) or "").strip()
+    clean = title
+    while shortened := _VIDEO_SUFFIX.sub("", clean):
+        if shortened == clean:
+            break
+        clean = shortened
+
+    artist, *song = _ARTIST_SEPARATOR.split(clean, maxsplit=1)
+    if artist and song and song[0]:
+        # A YouTube channel (e.g. RHINO) is not necessarily the artist.
+        text = f"{artist} {song[0]}"
+    elif clean != title:
+        author = (getattr(track, "author", None) or "").strip()
+        text = f"{author} {clean}" if author and author.casefold() not in clean.casefold() else clean
+    else:
+        return None
+    return "scsearch:" + " ".join(text.split())
+
+
 def _track_key(track: Any) -> str:
     return str(getattr(track, "identifier", None) or getattr(track, "uri", None) or getattr(track, "title", ""))
 
@@ -48,23 +79,27 @@ async def find_fallback(track: Any) -> Any | None:
     query = fallback_query(track)
     if query is None:
         return None
-    try:
-        results = await wavelink.Playable.search(query, source=None)
-    except wavelink.LavalinkLoadException:
-        return None
-    except Exception:
-        log.exception("Fallback search failed for %r", query)
-        return None
-    if not results:
-        return None
-    hits = list(results.tracks) if isinstance(results, wavelink.Playlist) else list(results)
-    if not hits:
-        return None
-    hit = hits[0]
-    # Don't "fall back" to the very same broken track.
-    if _track_key(hit) == _track_key(track):
-        return hits[1] if len(hits) > 1 else None
-    return hit
+    async def search(candidate: str) -> Any | None:
+        try:
+            results = await wavelink.Playable.search(candidate, source=None)
+        except wavelink.LavalinkLoadException:
+            return None
+        except Exception:
+            log.exception("Fallback search failed for %r", candidate)
+            return None
+        if not results:
+            return None
+        hits = results.tracks if isinstance(results, wavelink.Playlist) else results
+        failed_key = _track_key(track)
+        return next((hit for hit in hits if _track_key(hit) != failed_key), None)
+
+    hit = await search(query)
+    if hit is not None:
+        return hit
+    clean_query = _clean_soundcloud_query(track)
+    if clean_query and clean_query.casefold() != query.casefold():
+        return await search(clean_query)
+    return None
 
 
 async def try_fallback(gp: "GuildPlayer", failed: Any) -> Any | None:
